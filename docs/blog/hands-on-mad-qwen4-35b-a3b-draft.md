@@ -10,7 +10,7 @@ This post explains why the agent layer exists, what it contains, how it works, a
 
 - **Minimal glue for a new model:** Qwen4-35B-A3B-FP8 needed three entries in `scripts/vllm/models.json` (BF16 serving, FP8 serving, FP8 gsm8k accuracy), two YAML config entries, and one Dockerfile pinning a vLLM nightly that registers `Qwen4MoeForConditionalGeneration`. No run script changed.
 - **Steady baseline (concurrency 1, 1024 in / 1024 out):** median TPOT **5.26 ms** (0.11% spread over 3 runs), TTFT **74.3 ms**, E2EL **5,454 ms**.
-- **Three optimizations passed the keep gate — from env-var tuning to custom HIP C++ kernel synthesis:**
+- **Three optimizations (and their stack) passed the keep gate — from env-var tuning to custom HIP C++ kernel synthesis:**
   - **`mad-tune-search` (`VLLM_ROCM_USE_AITER=1`):** cut E2EL by **18.57%** (TPOT **5.26 → 4.26 ms**, −19.1%), at a **+19.0%** TTFT cost (**74.3 → 88.4 ms**).
   - **`mad-optimize --kernel fused_moe_kernel` (GEAK config tuning):** generated the missing MI350X Triton launch-config JSON (`E=256, N=512`), speeding up `fused_moe_kernel` **1.58×** (11.62 → 7.36 µs/launch) and cutting E2EL by **6.23%** (TPOT **5.27 → 4.93 ms**, TTFT flat).
   - **`mad-optimize --opt-mode fusion` on HyperConnection (GEAK custom HIP C++ code):** `kernel-tools.py targets` found three co-located Triton kernels in `amd/ops/hc.py` (12.4% share) sandwiched around two skinny BF16 projections. After Triton fusion hit `tl.dot` tile-16 and cross-block atomic ceilings (1.00×), GEAK authored a 2-kernel HIP C++ fused decode path (`M≤6`, 1.87× at `M=1`) plus a 3-kernel weight-shared MFMA path (`M=7..64`), cutting E2EL **9.84%** standalone (5,514 → 4,972 ms).
@@ -35,7 +35,7 @@ GPU performance tuning is a loop — build, benchmark, profile, change one lever
 
 MAD's agent layer puts the guardrails in code and contracts — a one-line `performance:` contract, one profiler depth per run, a deterministic keep gate, a host-wide GPU lock, and a read-only reporting agent — so the LLM handles reading and proposing while the harness enforces bookkeeping.
 
-**Why Qwen4-35B-A3B.** It was new to MAD (nothing pre-tuned) and mixes 30 linear-attention layers, 10 Triton sparse-attention layers, and 256 routed experts (8 active per token, FP8 128×128 block-wise, ~57 GB), spreading GPU time across several kernel families. The gated comparisons are single-GPU MI350X, TP 1, concurrency 1 (decode-latency regime). Section 4.5 also reports a one-sample sweep at concurrency 8 and 32.
+**Why Qwen4-35B-A3B.** It was new to MAD (nothing pre-tuned) and mixes 30 linear-attention layers, 10 Triton sparse-attention layers, and 256 routed experts (8 active per token, FP8 128×128 block-wise, ~57 GB), spreading GPU time across several kernel families. The gated comparisons are single-GPU MI350X, TP 1, concurrency 1 (decode-latency regime). Section 4.5 also reports a repeated (`n=2`) sweep at concurrency 8 and 32.
 
 ---
 
@@ -139,7 +139,7 @@ Run the mad-tune-search workflow in the foreground using the Workflow tool
 Report baseline and candidate medians, spreads, metric chosen, and gate verdicts.
 ```
 
-- **First run caught a workflow bug:** `VLLM_ROCM_USE_AITER=1` cut E2EL by **18.59%** (5462.6 → 4446.9 ms), but `gate()` rejected it because baseline reported `"median_e2el (ms)"` and candidate reported `"median_e2el (ms, lower is better)"`. We fixed `gate()` in `mad-tune-search.js` and `mad-optimize.js` to compare `(metric, unit)` (53 unit tests passing) and reran.
+- **First run caught a workflow bug:** `VLLM_ROCM_USE_AITER=1` cut E2EL by **18.59%** (5462.6 → 4446.9 ms), but `gate()` rejected it because baseline reported `"median_e2el (ms)"` and candidate reported `"median_e2el (ms, lower is better)"`. We fixed `gate()` in `mad-tune-search.js` and `mad-optimize.js` to compare `(metric, unit)` (54 workflow and 138 kernel-tool unit tests passing) and reran.
 - **Rerun result:** `c1-aiter-moe` (`VLLM_ROCM_USE_AITER=1`, `_MOE=1`) passed the gate at **−18.57% E2EL** (5455.7 → 4442.4 ms, spreads 0.60% / 0.16%); `c2` (`--max-num-batched-tokens`) errored cleanly because `run.sh` rejects that flag.
 - **The hidden trade-off:** In our alternating 5-run check (`results/qwen4/gate/`), AITER cut TPOT **19.1%** (5.26 → 4.26 ms) while raising TTFT **19.0%** (74.3 → 88.4 ms). The single-metric gate passed; a human still has to judge the prefill trade-off.
 
@@ -165,6 +165,15 @@ Report target kernel, GEAK diff, and gate verdict. Do not keep a patch that fail
 - **Stale-CSV bug caught & interleaved check:** The workflow initially reported −6.35% using stale Dec 16 baseline rows from accumulating `-o` CSVs. We fixed both workflows to timestamp scored CSVs per run and verified with a clean 4-run **interleaved** check (`results/qwen4/optimize_fused_moe_patched/il_*.csv`): E2EL dropped **5464.3 → 5123.9 ms (−6.23%, PASS)**, TPOT dropped **5.27 → 4.93 ms (−6.35%)**, and TTFT stayed flat (**75.7 → 76.2 ms**). A post-patch dispatch trace (`kernel_rank_patched.json`) confirmed `fused_moe_kernel` sped up **1.58×** (11.62 → 7.36 µs/launch, −36.6% GPU time at the exact same 828,240 launches) while neighboring kernels stayed within 2%.
 
 3. **Going beyond config tables — custom HIP C++ kernel synthesis (`amd/ops/hc.py` + `hyperconnection.py`):** To make `mad-optimize` discover editable kernel clusters automatically and go beyond launch-config JSONs, we added `kernel-tools.py targets` (maps `kernel_rank.json` onto `--kernel-path` and groups co-located kernels by defining file, preferring AMD/ROCm paths), `--opt-mode fusion|code`, `--geak-mode`, `--target-language`, and `--verify-kernel` (`kernel-tools.py diff`). On Qwen4's baseline rank, `kernel-tools.py targets` automatically recommended `models/qwen4_exp/amd/ops/hc.py` — three Triton kernels (`_hc_combine_norm_kernel`, `_hc_silu_kernel`, `_hc_gate_mix_kernel`, 12.4% combined share) called inside `GatedResidual.combine_and_mix` (`amd/hyperconnection.py`) around two skinny BF16 projections (`wvSplitK_hf_sml_*`).
+
+**Claude Code prompt (targeting the editable HyperConnection cluster in HIP C++):**
+
+```text
+Run the mad-optimize workflow in the foreground using the Workflow tool
+(scriptPath: ".claude/workflows/mad-optimize.js") with JSON args:
+{"tag":"pyt_vllm_qwen4-35b-a3b_fp8","optMode":"fusion","targetLanguage":"hip","verifyKernel":true,"budget":4,"repeats":2,"execute":true,"kernelPath":"/path/to/vllm_src","mount":"/usr/local/lib/python3.14/dist-packages/vllm=/path/to/vllm_src","additionalContext":{"docker_gpus":"0","docker_mounts":{"/hfcache":"/path/to/hf_cache"},"docker_env_vars":{"HF_HUB_CACHE":"/hfcache/hub","HF_HUB_OFFLINE":"1"}}}
+Report target cluster, GEAK diff, gate verdict, and post-patch kernel-tools.py diff.
+```
    - **Triton fusion null result (honest diagnostic):** A 3-direction Triton fusion run (`results/qwen4/optimize_hc_triton_null/`) produced **1.00×**: `tl.dot`'s minimum tile size 16 left half of MI350X's 256 CUs idle, and Triton cross-block atomics cost ~6 µs vs. ~2.5 µs for stock `combine_norm`.
    - **Custom HIP C++ fusion (`budget=4`, `results/qwen4/optimize_hc_hip/`):** Directing GEAK to author HIP C++ kernels compiled via `hipcc` (`torch.utils.cpp_extension.load_inline`, guarded by token count `M`) succeeded across 2 rounds (**1.47×** weighted microbenchmark speedup; **1.87×** at `M=1`: 12.21 → 6.53 µs): Round 1 built a 2-kernel fused HIP decode path for `M≤6` (recomputing combine+norm in registers/LDS + down/inject GEMV + SiLU in `k1`; up GEMV + sigmoid + gate-mix directly to `[M, 2048]` in `k2` with no `[M, 8192]` gate tensor in HBM); Round 2 added a 3-kernel weight-shared MFMA path for `M=7..64` while keeping stock for `M≥128`.
    - **Clean end-to-end gate (concurrency 1, interleaved `n=2` per side):** Standalone HC-HIP cut E2EL **5514.2 → 4971.7 ms (−9.84%, PASS; spreads 0.18% / 0.82%)** and TPOT **5.32 → 4.79 ms (−10.03%)**. **Stacked with the GEAK `fused_moe` JSON** (still zero AITER), E2EL dropped **5514.2 → 4594.3 ms (−16.68%, PASS; spread 0.14%)**, TPOT dropped **5.32 → 4.42 ms (−16.94%)**, throughput rose **+19.84%** (368.2 → 441.2 tok/s), and TTFT stayed flat (**72.8 → 74.3 ms**).
@@ -188,7 +197,7 @@ Report target kernel, GEAK diff, and gate verdict. Do not keep a patch that fail
 
 *\*Baseline throughput spread at concurrency 8 (26.2%) and 32 (11.2%) exceeds the median delta due to cold-shape JIT stalls in baseline runs; stacked throughput stayed flat across repeats (1.3% / 0.0% spread) with no regression at any concurrency.*
 
-![End-to-end latency before and after for both executed workflows: mad-tune-search (-18.57% with AITER) and mad-optimize --kernel fused_moe_kernel (-6.23% with GEAK MoE JSON).](figures/qwen4-e2el-workflows.svg)
+![End-to-end latency before and after across executed workflows: mad-tune-search (-18.57% with AITER) and mad-optimize (-6.23% with GEAK MoE JSON, -9.84% with GEAK HIP C++ HC, and -16.68% stacked).](figures/qwen4-e2el-workflows.svg)
 
 ### 4.6 Accuracy check on 5-shot gsm8k
 
@@ -206,7 +215,7 @@ Run once with default config, once with VLLM_ROCM_USE_AITER=1, and once with /pa
 | GEAK-tuned MoE | `TritonExperts` (`E=256,N=512` JSON) | `0.8575 ± 0.0096` | `0.8757 ± 0.0091` |
 | **Stacked GEAK HIP C++ + MoE JSON** | Custom HIP `k1`/`k2` + `E=256,N=512` JSON | **`0.8650 ± 0.0094`** | **`0.8810 ± 0.0089`** |
 
-![5-shot gsm8k exact-match scores (flexible-extract and strict-match) with ±1 SE error bars across all four runs.](figures/qwen4-accuracy-gsm8k.svg)
+![5-shot gsm8k exact-match scores (flexible-extract and strict-match) with ±1 SE error bars across all five runs.](figures/qwen4-accuracy-gsm8k.svg)
 
 All four configurations fall within one standard error of baseline (the default itself shifted by 0.0023 between runs). No Qwen4 run produced NaN, Inf, or garbage outputs, so Numeric Doctor (`mad-debug-numeric`) was not needed.
 
