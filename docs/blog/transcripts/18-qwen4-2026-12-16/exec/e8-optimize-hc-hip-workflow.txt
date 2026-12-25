@@ -1,0 +1,4 @@
+Run the mad-optimize workflow in the foreground using the Workflow tool
+(scriptPath: ".claude/workflows/mad-optimize.js") with JSON args:
+{"tag":"pyt_vllm_qwen4-35b-a3b_fp8","optMode":"fusion","targetLanguage":"hip","verifyKernel":true,"budget":2,"repeats":2,"execute":true,"runStamp":"hchipe2e","kernelPath":"/home/ysha/qwen4_src/vllm_e2e_workflow","mount":"/usr/local/lib/python3.14/dist-packages/vllm=/home/ysha/qwen4_src/vllm_e2e_workflow","additionalContext":{"docker_gpus":"0","docker_mounts":{"/hfcache":"/home/ysha/Public/MAD"},"docker_env_vars":{"HF_HUB_CACHE":"/hfcache","HF_HUB_OFFLINE":"1"}}}
+Report target cluster, GEAK diff, gate verdict, and post-patch kernel-tools.py diff. Do not keep a patch that fails the gate.
